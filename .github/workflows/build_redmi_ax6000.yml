@@ -71,9 +71,59 @@ jobs:
         run: |
           cd openwrt/package/lean && rm -rf luci-theme-argon && git clone https://github.com/jerrykuku/luci-theme-argon.git luci-theme-argon
           cd ../.. && rm -f feeds.conf.default && cp ../feeds.conf.default feeds.conf.default
-          mkdir -p files/usr/share/v2ray files/usr/share/xray && cd files/usr/share/v2ray && wget https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat && wget https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat && cp geoip.dat geosite.dat ../xray/
-          
-          
+          mkdir -p files/usr/share/v2ray files/usr/share/xray
+          curl -fL --retry 3 --retry-delay 3 -o files/usr/share/v2ray/geoip.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
+          curl -fL --retry 3 --retry-delay 3 -o files/usr/share/v2ray/geosite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+          cp files/usr/share/v2ray/geoip.dat files/usr/share/v2ray/geosite.dat files/usr/share/xray/
+
+      - name: Bundle latest proxy binaries and router configs
+        run: |
+          set -euo pipefail
+          TMP_BIN="$(mktemp -d)"
+          mkdir -p openwrt/files/usr/bin openwrt/files/etc/sysctl.d
+
+          # 1) Bundle latest official Xray-core (arm64) into /rom/usr/bin/xray so Passwall configs
+          #    requiring newer Xray versions never fail when feeds lag behind upstream Go/Xray releases.
+          curl -fL --retry 3 --retry-delay 3 \
+            -o "$TMP_BIN/Xray-linux-arm64-v8a.zip" \
+            "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip"
+          unzip -q "$TMP_BIN/Xray-linux-arm64-v8a.zip" xray -d "$TMP_BIN"
+          file "$TMP_BIN/xray" | grep -qE "ELF 64-bit LSB.*(ARM aarch64|aarch64)"
+          install -m 0755 "$TMP_BIN/xray" openwrt/files/usr/bin/xray
+          echo "Bundled latest Xray-core arm64 into openwrt/files/usr/bin/xray"
+
+          # 2) Bundle latest official ChinaDNS-NG & Geoview arm64 binaries (non-fatal fallback to feed build)
+          if curl -fL --retry 3 --retry-delay 3 \
+              -o "$TMP_BIN/chinadns-ng" \
+              "https://github.com/zfl9/chinadns-ng/releases/latest/download/chinadns-ng+wolfssl@aarch64-linux-musl@generic+v8a@fast+lto" && \
+             file "$TMP_BIN/chinadns-ng" | grep -qE "ELF 64-bit LSB.*(ARM aarch64|aarch64)"; then
+            install -m 0755 "$TMP_BIN/chinadns-ng" openwrt/files/usr/bin/chinadns-ng
+            echo "Bundled latest ChinaDNS-NG arm64 into openwrt/files/usr/bin/chinadns-ng"
+          else
+            echo "WARN: Upstream ChinaDNS-NG prebuilt asset unavailable, keeping feed build"
+          fi
+
+          if curl -fL --retry 3 --retry-delay 3 \
+              -o "$TMP_BIN/geoview" \
+              "https://github.com/Snowie2000/geoview/releases/latest/download/geoview-linux-arm64" && \
+             file "$TMP_BIN/geoview" | grep -qE "ELF 64-bit LSB.*(ARM aarch64|aarch64)"; then
+            install -m 0755 "$TMP_BIN/geoview" openwrt/files/usr/bin/geoview
+            echo "Bundled latest Geoview arm64 into openwrt/files/usr/bin/geoview"
+          else
+            echo "WARN: Upstream Geoview prebuilt asset unavailable, keeping feed build"
+          fi
+
+          # 3) Bake baseline TCP/BBR/fq_codel sysctl tuning into /rom/etc/sysctl.d/99-router-perf.conf
+          cat << 'EOF' > openwrt/files/etc/sysctl.d/99-router-perf.conf
+          net.core.default_qdisc = fq_codel
+          net.ipv4.tcp_congestion_control = bbr
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_rmem = 4096 131072 16777216
+          net.ipv4.tcp_wmem = 4096 65536 16777216
+          EOF
+
+          rm -rf "$TMP_BIN"
 
       - name: Update feeds
         run: cd openwrt && ./scripts/feeds update -a
@@ -179,6 +229,14 @@ jobs:
                       " \t.name = \"ieee80211\",\n"
                   )
                   print("Added mac80211 build/503-fix-wiphy-namespace-6.18.65.patch")
+
+          # 5) Fix luci-app-softethervpn init script to call fw4 reload on nftables/fw4 builds
+          for init_script in Path("openwrt").rglob("etc/init.d/softethervpn"):
+              if init_script.is_file() and not init_script.is_symlink():
+                  txt = init_script.read_text(errors="ignore")
+                  if "fw3 reload" in txt:
+                      init_script.write_text(txt.replace("fw3 reload", "fw4 reload"))
+                      print(f"Patched {init_script}: replaced fw3 reload with fw4 reload")
           PY
 
       - name: Custom configure file
